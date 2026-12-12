@@ -1,0 +1,256 @@
+# Ambience free-archive harvester.
+# Runs on GitHub's servers (open internet) on the 1st of every month,
+# collects public-domain / CC0 / CC BY images from open archives and
+# publishes them as a GitHub Release. Claude's monthly task on the 2nd
+# downloads that release, curates it and files the picks on Jeff's Mac.
+name: harvest
+on:
+  schedule:
+    - cron: "17 5 1 * *"      # 1st of the month, 05:17 UTC
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency: harvest
+jobs:
+  harvest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils >/dev/null
+          pip install -q pillow requests
+      - name: Write harvester
+        run: |
+          cat > harvest.py <<'PY'
+          import json, os, re, sys, time, subprocess, hashlib, datetime, io, glob
+          import requests
+          from PIL import Image
+          Image.MAX_IMAGE_PIXELS = None
+          UA = {"User-Agent": "ambience-archive-harvester/1.0 (https://github.com/%s)" % os.environ.get("GITHUB_REPOSITORY", "")}
+          OUT = "out"; os.makedirs(OUT, exist_ok=True)
+          STATE_F = "state.json"
+          state = json.load(open(STATE_F)) if os.path.exists(STATE_F) else {"seen": [], "offsets": {}, "patents_done": []}
+          seen = set(state["seen"]); manifest = []
+          MAX_TOTAL = 170; MIN_SIDE = 1500; BOX = 3000
+
+          # ---- what to look for (topic -> search terms) ----
+          TOPICS = {
+            "bauhaus": ["Bauhaus Dessau 1926", "Bauhaus poster 1923", "Kandinsky Bauhaus", "Marcel Breuer tubular steel", "Bauhaus Weimar"],
+            "usm": ["Swiss poster Cardinaux", "Plakatsammlung Basel poster", "Swiss National Library poster", "Swiss railway poster"],
+            "eames": ["molded plywood chair", "mid-century modern interior 1950", "Gottscho-Schleisner living room modern", "fiberglass chair"],
+            "light": ["desk lamp patent", "balanced arm lamp", "lamp catalogue 1930", "electric lamp advertisement"],
+            "sede": ["upholsterer engraving", "leather tannery engraving", "sofa 19th century design drawing", "Encyclopédie tapissier"],
+            "basel": ["Basel Rhein historische Ansicht", "Basel Merian", "Basel photochrom", "Basel Münster lithograph", "Kleinbasel historisch", "Basel Fasnacht historisch", "Vogel Gryff"],
+            "coffee": ["coffee advertisement poster", "coffee plant botanical illustration", "coffee house engraving", "espresso machine", "coffee roasting engraving", "coffee mill patent"],
+            "vinyl": ["gramophone advertisement", "phonograph Edison", "Berliner gramophone", "record player 1950", "loudspeaker horn", "jazz club 1940s"],
+            "drawing": ["technical drawing furniture", "architectural drawing modernism", "Encyclopédie planche", "mechanical drawing 19th century"],
+            "texture": ["marbled paper", "wallpaper sample 19th century", "paste paper", "endpaper pattern", "woodgrain specimen"],
+          }
+          PATENTS = {  # free-to-reuse patent drawings, rendered from the official PDFs
+            "light": ["USD302734S", "USD305155S", "US2090439A", "USD302735S"],
+            "eames": ["USD147615S", "US2667210A", "US2956618A", "US2554490A", "US2893469A", "USD155272S"],
+            "coffee": ["US726793A", "US2715868A", "US2878747A"],
+            "vinyl": ["US534543A", "US372786A", "US227679A", "US2310243A", "US2373692A", "US2537141A", "US200521A"],
+            "usm": ["CH429317A"],
+            "sede": ["WO2003030689A1"],
+          }
+          SEED_COMMONS = {  # hand-picked in Dec 2026
+            "bauhaus": ["Portrait de Kandinsky, Hugo Erfurth, 1925.png", "Oskar Schlemmer Bauhausausstellung 1923.jpg"],
+            "usm": ["CH-000957-X-3396 Cardinaux.jpg", "CH-NB Poster Collection SNL TOUR 186.jpg", "Emil Cardinaux Palace Hotel St Moritz 1921.jpg", "Emil Cardinaux Lötschberg Berne-Simplon 1921.jpg", "Emil Cardinaux Rhätische Bahn Graubünden 1913.jpg"],
+            "sede": ["Encyclopedie volume 8-219.png"],
+            "basel": ["Vogelschauplan Basel 1847 Johann Friedrich Mähly HMB 1901-108 C110.jpg", "Gezicht op Bazel met drie Rijnbruggen Basel, die 3 Rheinbrücken (titel op object), RP-F-F01131-CK.jpg", "Dufourbrücke Basel (1857).jpg", "3tes Kantonal-Schützenfest beider Basel in Liestal (1903) - Burkhard Mangold.tiff", "CH-000957-X-1119 Mangold.tif"],
+            "coffee": ["Coffea arabica - Köhler–s Medizinal-Pflanzen-189.jpg", "Henri Meunier, Rajah, advertising poster, 1897.jpg", "Frontispiece to Traitez nouveaux & curieux du café, du thé et du chocolate.jpg", "1888 Eight O Clock coffee ad.png"],
+            "vinyl": ["His Master's Voice.jpg", "Berliner Grammophon Hannover.jpg", "Kämmer and Reinhardt Gramophone.jpg"],
+            "texture": ["Encyclopedie volume 4-276.png"],
+          }
+
+          def get(url, **kw):
+              for i in range(3):
+                  try:
+                      r = requests.get(url, headers=UA, timeout=60, **kw)
+                      if r.status_code == 429: time.sleep(10); continue
+                      return r
+                  except Exception as e:
+                      print("  get failed", url[:90], e); time.sleep(3)
+              return None
+
+          def slug(s, n=48):
+              s = re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+              return s[:n].strip("-") or "image"
+
+          def save_image(data, topic, title, year, src):
+              try:
+                  im = Image.open(io.BytesIO(data)); im.load()
+              except Exception as e:
+                  print("  not an image", e); return None
+              w, h = im.size
+              if max(w, h) < MIN_SIDE: return None
+              if max(w, h) > BOX:
+                  im.thumbnail((BOX, BOX))
+              if im.mode not in ("RGB", "L"): im = im.convert("RGB")
+              name = f"{topic}-{slug(title)}-{slug(str(year), 12) or 'nd'}-{src}.jpg"
+              base, k = name[:-4], 1
+              while os.path.exists(os.path.join(OUT, name)):
+                  k += 1; name = f"{base}-{k}.jpg"
+              im.save(os.path.join(OUT, name), "JPEG", quality=88, optimize=True)
+              return name, im.size
+
+          def add(uid, data, topic, title, creator, year, page, lic, attrib, src):
+              if len(manifest) >= MAX_TOTAL or uid in seen: return
+              res = save_image(data, topic, title, year, src)
+              seen.add(uid)
+              if not res: return
+              name, (w, h) = res
+              manifest.append(dict(file=name, topic=topic, title=title, creator=creator, year=str(year),
+                                   source_page=page, licence=lic, attribution_required=attrib, width=w, height=h, id=uid))
+              print("  +", name)
+
+          def strip(html):
+              return re.sub(r"<[^>]+>", "", html or "").strip()
+
+          # ---- Wikimedia Commons ----
+          OKLIC = re.compile(r"^(public domain|pd|cc0|cc by \d|cc-by-\d|no restrictions)", re.I)
+          def commons_pages(params):
+              base = {"action": "query", "format": "json", "prop": "imageinfo",
+                      "iiprop": "url|size|extmetadata|mime", "iiurlwidth": BOX, "iiurlheight": BOX}
+              base.update(params)
+              r = get("https://commons.wikimedia.org/w/api.php", params=base)
+              if not r or r.status_code != 200: return []
+              return list(r.json().get("query", {}).get("pages", {}).values())
+          def commons_take(p, topic):
+              ii = (p.get("imageinfo") or [None])[0]
+              if not ii: return
+              uid = "commons:" + p["title"]
+              if uid in seen: return
+              md = {k: v.get("value") for k, v in ii.get("extmetadata", {}).items()}
+              lic = strip(md.get("LicenseShortName", ""))
+              if not OKLIC.match(lic) or "sa" in lic.lower().split(): return
+              if re.search(r"by-sa|by sa|nc|nd", lic, re.I): return
+              if md.get("NonFree") in ("true", True): return
+              if max(ii.get("width", 0), ii.get("height", 0)) < MIN_SIDE: return
+              url = ii.get("thumburl") or ii.get("url")
+              r = get(url)
+              if not r or r.status_code != 200: return
+              attrib = "yes" if re.match(r"cc by", lic, re.I) or md.get("AttributionRequired") == "true" else "no"
+              title = strip(md.get("ObjectName", "")) or p["title"][5:].rsplit(".", 1)[0]
+              year = re.search(r"\b(1[4-9]\d\d|20[0-2]\d)\b", strip(md.get("DateTimeOriginal", "")) or "")
+              add(uid, r.content, topic, title, strip(md.get("Artist", ""))[:120], year.group(1) if year else "",
+                  ii.get("descriptionurl", ""), lic, attrib, "commons")
+
+          for topic, files in SEED_COMMONS.items():
+              for f in files:
+                  for p in commons_pages({"titles": "File:" + f}): commons_take(p, topic)
+          for topic, qs in TOPICS.items():
+              for q in qs:
+                  off = state["offsets"].get("c:" + q, 0)
+                  pages = commons_pages({"generator": "search", "gsrsearch": q + " filetype:bitmap", "gsrnamespace": 6, "gsrlimit": 12, "gsroffset": off})
+                  state["offsets"]["c:" + q] = off + 12
+                  for p in pages[:12]: commons_take(p, topic)
+                  time.sleep(1)
+
+          # ---- Library of Congress (no known restrictions) ----
+          LOCQ = {"basel": ["Basel Switzerland", "Rhine Switzerland photochrom"], "coffee": ["coffee advertisement", "coffee house"],
+                  "vinyl": ["phonograph", "gramophone"], "eames": ["Gottscho-Schleisner modern living room"], "light": ["lamp advertisement"]}
+          for topic, qs in LOCQ.items():
+              for q in qs:
+                  sp = state["offsets"].get("l:" + q, 1)
+                  r = get("https://www.loc.gov/photos/", params={"q": q, "fo": "json", "c": 10, "sp": sp})
+                  state["offsets"]["l:" + q] = sp + 1
+                  if not r or r.status_code != 200: continue
+                  for it in r.json().get("results", [])[:10]:
+                      uid = "loc:" + it.get("id", "")
+                      if uid in seen: continue
+                      ir = get(it["id"].rstrip("/") + "/", params={"fo": "json"})
+                      if not ir or ir.status_code != 200: continue
+                      item = ir.json().get("item", {})
+                      rights = " ".join(item.get("rights_advisory", []) if isinstance(item.get("rights_advisory"), list) else [str(item.get("rights_advisory", ""))])
+                      if "no known restrictions" not in rights.lower(): seen.add(uid); continue
+                      imgs = [u.split("#")[0] for u in it.get("image_url", []) if ".jpg" in u]
+                      if not imgs: continue
+                      dr = get(imgs[-1])
+                      if not dr or dr.status_code != 200: continue
+                      add(uid, dr.content, topic, it.get("title", "")[:120], ", ".join(item.get("contributor_names", [])[:2]) if isinstance(item.get("contributor_names"), list) else "",
+                          (it.get("date") or "")[:4], it["id"], "No known restrictions on publication (Library of Congress)", "no", "loc")
+                      time.sleep(1)
+
+          # ---- The Met Open Access (CC0) ----
+          METQ = {"coffee": ["coffee pot", "coffee service"], "texture": ["wallpaper", "textile sample"], "drawing": ["ornament design drawing"], "bauhaus": ["Bauhaus"]}
+          for topic, qs in METQ.items():
+              for q in qs:
+                  r = get("https://collectionapi.metmuseum.org/public/collection/v1/search", params={"q": q, "hasImages": "true"})
+                  if not r or r.status_code != 200: continue
+                  ids = r.json().get("objectIDs") or []
+                  off = state["offsets"].get("m:" + q, 0); state["offsets"]["m:" + q] = off + 15
+                  for oid in ids[off:off + 15]:
+                      uid = f"met:{oid}"
+                      if uid in seen: continue
+                      o = get(f"https://collectionapi.metmuseum.org/public/collection/v1/objects/{oid}")
+                      if not o or o.status_code != 200: continue
+                      o = o.json()
+                      if not o.get("isPublicDomain") or not o.get("primaryImage"): seen.add(uid); continue
+                      dr = get(o["primaryImage"])
+                      if not dr or dr.status_code != 200: continue
+                      add(uid, dr.content, topic, o.get("title", "")[:120], o.get("artistDisplayName", ""), o.get("objectBeginDate", ""),
+                          o.get("objectURL", ""), "CC0 (The Met Open Access)", "no", "met")
+
+          # ---- Smithsonian / Cooper Hewitt (CC0), DEMO_KEY ----
+          SIQ = {"texture": ["sidewall wallpaper"], "light": ["lamp drawing"], "eames": ["Eames"]}
+          for topic, qs in SIQ.items():
+              for q in qs:
+                  r = get("https://api.si.edu/openaccess/api/v1.0/search", params={"q": q + " AND online_media_type:Images", "rows": 15, "api_key": os.environ.get("SI_KEY", "DEMO_KEY")})
+                  if not r or r.status_code != 200: continue
+                  for row in r.json().get("response", {}).get("rows", []):
+                      c = row.get("content", {}); dn = c.get("descriptiveNonRepeating", {})
+                      for m in (dn.get("online_media", {}) or {}).get("media", [])[:1]:
+                          if (m.get("usage") or {}).get("access") != "CC0": continue
+                          uid = "si:" + row.get("id", "")
+                          if uid in seen: continue
+                          dr = get(m.get("content", "") + ("&max=3000" if "deliveryService" in m.get("content", "") else ""))
+                          if not dr or dr.status_code != 200: continue
+                          add(uid, dr.content, topic, row.get("title", "")[:120], "", "", dn.get("record_link", ""), "CC0 (Smithsonian Open Access)", "no", "smithsonian")
+
+          # ---- Patents: render drawing sheets from the official PDF ----
+          for topic, nums in PATENTS.items():
+              for num in nums:
+                  if num in state["patents_done"] or len(manifest) >= MAX_TOTAL: continue
+                  r = get(f"https://patents.google.com/patent/{num}/en")
+                  state["patents_done"].append(num)
+                  if not r or r.status_code != 200: continue
+                  pdf = re.search(r"https://patentimages\.storage\.googleapis\.com/[^\"'\s]+\.pdf", r.text)
+                  t = re.search(r"<title>([^<]+)</title>", r.text)
+                  title = (t.group(1).split(" - ")[1] if t and " - " in t.group(1) else num).strip()
+                  ndraw = len(set(re.findall(r"-drawings-page-(\d+)\.png", r.text))) or 2
+                  d = re.search(r"(1[89]\d\d|20[0-2]\d)-\d\d-\d\d", r.text)
+                  if not pdf: continue
+                  pr = get(pdf.group(0))
+                  if not pr or pr.status_code != 200: continue
+                  open("p.pdf", "wb").write(pr.content)
+                  for f in glob.glob("pg-*.png"): os.remove(f)
+                  subprocess.run(["pdftoppm", "-r", "200", "-f", "1", "-l", str(min(ndraw + 1, 6)), "-png", "p.pdf", "pg"], check=False)
+                  for i, f in enumerate(sorted(glob.glob("pg-*.png")), 1):
+                      add(f"patent:{num}:{i}", open(f, "rb").read(), topic, f"{title} {num} sheet {i}", "", d.group(1) if d else "",
+                          f"https://patents.google.com/patent/{num}/en", "Patent drawing (free to reuse)", "no", "patent")
+
+          json.dump(manifest, open(os.path.join(OUT, "manifest.json"), "w"), indent=1, ensure_ascii=False)
+          state["seen"] = sorted(seen); json.dump(state, open(STATE_F, "w"), indent=0)
+          print(f"harvested {len(manifest)} images")
+          PY
+      - name: Harvest
+        run: python harvest.py
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="harvest-$(date -u +%Y-%m-%d-%H%M)"
+          gh release create "$TAG" out/* --title "$TAG" --notes "Monthly free-archive harvest" --latest
+          # keep only the 3 newest harvests
+          gh release list --limit 50 --json tagName --jq '.[3:][].tagName' | while read t; do gh release delete "$t" --yes --cleanup-tag; done
+      - name: Save state
+        run: |
+          git config user.name "ambience-harvester"; git config user.email "harvester@users.noreply.github.com"
+          git add state.json && git commit -m "harvest state $(date -u +%F)" && git push || echo "no state change"
